@@ -12,13 +12,13 @@ Import-Module ps2exe
 if (Test-Path $exe) { Remove-Item $exe -Force }
 
 Invoke-ps2exe -inputFile $src -outputFile $exe `
-    -noConsole -STA `
+    -noConsole -STA -requireAdmin `
     -title    'POE Priority / Affinity Tool' `
     -description 'Set PathOfExile process priority and CPU affinity' `
     -company  'POE2-TOOL' `
     -product  'POE Priority / Affinity Tool' `
     -copyright 'POE2-TOOL' `
-    -version  '1.0.0.0'
+    -version  '1.1.0.0'
 
 if (Test-Path $exe) {
     $len = (Get-Item $exe).Length

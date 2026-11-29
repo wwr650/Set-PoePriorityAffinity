@@ -4,6 +4,9 @@
     POE 处理器优先级 / 核心亲和性 图形设置工具 (WinForms GUI)
 
 .DESCRIPTION
+    - 默认以管理员权限启动: 普通权限运行时自动申请 UAC 提权重启,
+      取消 UAC 则以普通权限继续运行, 可随时点“以管理员重启”
+      (打包后的 EXE 同时嵌入了 requireAdmin 清单, 由系统直接提示提权)
     - 勾选要使用的 CPU 逻辑核心(取消勾选即屏蔽该核心)
     - 选择进程优先级(实时/高/高于正常/正常/低于正常/低)
     - 目标进程名为可编辑下拉框, 默认 PathOfExile_x64
@@ -30,6 +33,54 @@ Add-Type -AssemblyName System.Drawing
 $script:AppTitle    = 'POE 优先级 / 核心 设置工具'
 $script:AllowExit   = $false
 
+# 判断当前是否以“编译后的 EXE”方式运行 (ps2exe)
+# 若直接跑 powershell.exe 则不是 EXE; 若 MainModule 是非 powershell 的 .exe 则是打包后的可执行文件
+$script:RunningExe = $null
+try {
+    $main = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+    if ($main -and $main.ToLower().EndsWith('.exe') -and $main -notmatch 'powershell(_ise)?\.exe$') {
+        $script:RunningExe = $main
+    }
+} catch { }
+
+$script:ScriptPath = if ($PSCommandPath)          { $PSCommandPath }
+                     elseif ($script:RunningExe)   { $script:RunningExe }
+                     else                          { (Get-Item '.\PoePriorityGui.ps1').FullName }
+
+# ---------- 当前是否已提升(管理员)权限 ----------
+$script:IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+
+# 提权判断发生在界面/日志组件初始化之前, 这里直接写日志文件
+$script:LogPath = Join-Path (Split-Path $script:ScriptPath -Parent) 'PoePriorityGui.log'
+function Write-StartupLog([string]$msg) {
+    try {
+        Add-Content -Path $script:LogPath `
+            -Value ('[' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '] ' + $msg) -Encoding UTF8
+    } catch { }
+}
+
+# ---------- 默认以管理员权限启动 ----------
+# 非提权启动时自动申请 UAC 提权重启; 用户取消 UAC 则退回普通权限继续运行。
+# 该检查必须在获取单实例互斥锁之前完成, 否则本实例占锁会让提权后的新实例误判“已在运行”。
+$script:ElevCancel = $null
+if (-not $script:IsAdmin) {
+    try {
+        $extra = if ($StartMinimized) { @('-StartMinimized') } else { @() }
+        if ($script:RunningExe) {
+            Start-Process -FilePath $script:RunningExe -ArgumentList $extra -Verb RunAs -ErrorAction Stop
+        } else {
+            Start-Process -FilePath 'powershell.exe' -ArgumentList `
+                (@('-NoProfile','-ExecutionPolicy','Bypass','-File', $script:ScriptPath) + $extra) `
+                -Verb RunAs -ErrorAction Stop
+        }
+        Write-StartupLog '默认以管理员权限启动: 已申请 UAC 提权, 当前普通权限实例退出'
+        exit 0
+    } catch {
+        # 取消 UAC / 无提权能力: 不阻断启动, 后续界面仍可用“以管理员重启”重试
+        $script:ElevCancel = $_.Exception.Message
+    }
+}
+
 # ---------- 单实例: 只允许运行一个 ----------
 # 命名互斥锁; Global\ 前缀使普通权限与提权实例共享同一锁
 $script:MutexName = 'Global\PoePriorityGui_SingleInstance'
@@ -45,20 +96,6 @@ if (-not $script:SingleMutex.WaitOne(0)) {
         exit 0
     }
 }
-
-# 判断当前是否以“编译后的 EXE”方式运行 (ps2exe)
-# 若直接跑 powershell.exe 则不是 EXE; 若 MainModule 是非 powershell 的 .exe 则是打包后的可执行文件
-$script:RunningExe = $null
-try {
-    $main = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
-    if ($main -and $main.ToLower().EndsWith('.exe') -and $main -notmatch 'powershell(_ise)?\.exe$') {
-        $script:RunningExe = $main
-    }
-} catch { }
-
-$script:ScriptPath = if ($PSCommandPath)          { $PSCommandPath }
-                     elseif ($script:RunningExe)   { $script:RunningExe }
-                     else                          { (Get-Item '.\PoePriorityGui.ps1').FullName }
 
 # ---------- 目标进程 / 优先级选项 ----------
 $priorityMap = [ordered]@{
@@ -80,16 +117,12 @@ $script:ProcConfigPath = Join-Path (Split-Path $script:ScriptPath -Parent) 'PoeP
 # ---------- 日志配置 ----------
 # 日志文件与程序同目录(exe 或 ps1 所在目录)
 $script:LogDir    = Split-Path $script:ScriptPath -Parent
-$script:LogPath   = Join-Path $script:LogDir 'PoePriorityGui.log'
 $script:MaxLogLines = 400   # 界面积分行上限, 防止文本框无限增长拖垮 UI
 $script:LogFileOn   = $true # 是否写文件日志
 
 # ---------- 逻辑核心总数 ----------
 $logicalProcessors = [int](Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors
 if ($logicalProcessors -lt 1) { $logicalProcessors = 1 }
-
-# ---------- 当前是否已提升(管理员)权限 ----------
-$script:IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
 # ================= 窗体 =================
 $form = New-Object System.Windows.Forms.Form
@@ -283,6 +316,8 @@ $btnAdmin.Text = '以管理员重启'
 $btnAdmin.Location = New-Object System.Drawing.Point(400, 664)
 $btnAdmin.Size = New-Object System.Drawing.Size(180, 30)
 $btnAdmin.Add_Click({ Invoke-RelaunchElevated })
+# 默认已提权时无需再提供重启入口
+$btnAdmin.Visible = -not $script:IsAdmin
 $form.Controls.Add($btnAdmin)
 
 # ================= 托盘 =================
@@ -660,6 +695,9 @@ $chkAutoStart.Checked = Test-AutoStart
 Init-ProcCombo
 Refresh-Status
 Write-Log ('工具已启动, 逻辑核心 {0} 个, 当前权限: {1}' -f $logicalProcessors, ($(if ($script:IsAdmin) {'管理员'} else {'普通'})))
+if ($script:ElevCancel) {
+    Write-Log ('默认提权启动未完成(可点“以管理员重启”): ' + $script:ElevCancel)
+}
 
 if ($StartMinimized) {
     Hide-ToTray
