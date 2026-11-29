@@ -6,7 +6,11 @@
 .DESCRIPTION
     - 勾选要使用的 CPU 逻辑核心(取消勾选即屏蔽该核心)
     - 选择进程优先级(实时/高/高于正常/正常/低于正常/低)
-    - 可选择目标进程名,默认 PathOfExile_x64
+    - 目标进程名为可编辑下拉框, 默认 PathOfExile_x64
+    - 输入后需“确认”(回车 / 选中下拉项 / 点“检测” / 点“应用设置”)才记忆,
+      且仅当该进程确实存在; 确认后的名字写入同目录 PoePriorityGui.config,
+      下次启动直接出现在下拉列表中
+    - 记忆可删除: 点“删除”按钮移除当前名字, 或展开下拉列表时按 Delete 删除高亮项
     - “应用设置”立即对正在运行的目标进程生效
     - “后台自动监控”会定时对新启动的目标进程自动套用设置
     - “开机自启(登录时最小化到托盘)”写入当前用户 Run 注册表项
@@ -70,6 +74,9 @@ $priorityMap = [ordered]@{
 $script:RunKey   = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $script:RunValue = 'PoePriorityGui'
 
+# 目标进程名历史(下拉框记忆)保存位置: 与程序同目录
+$script:ProcConfigPath = Join-Path (Split-Path $script:ScriptPath -Parent) 'PoePriorityGui.config'
+
 # ---------- 日志配置 ----------
 # 日志文件与程序同目录(exe 或 ps1 所在目录)
 $script:LogDir    = Split-Path $script:ScriptPath -Parent
@@ -97,27 +104,39 @@ $form.Icon = [System.Drawing.SystemIcons]::Application
 $lblProc = New-Object System.Windows.Forms.Label
 $lblProc.Text = '目标进程名:'
 $lblProc.Location = New-Object System.Drawing.Point(15, 18)
-$lblProc.Size = New-Object System.Drawing.Size(80, 22)
+$lblProc.Size = New-Object System.Drawing.Size(76, 22)
 $form.Controls.Add($lblProc)
 
-$txtProc = New-Object System.Windows.Forms.TextBox
-$txtProc.Text = 'PathOfExile_x64'
-$txtProc.Location = New-Object System.Drawing.Point(100, 16)
-$txtProc.Size = New-Object System.Drawing.Size(220, 24)
-$form.Controls.Add($txtProc)
+# 可编辑下拉框: 输入后需回车/选列表项/点检测 才确认并记忆; 列表展开时可按 Delete 删除条目
+$cboProc = New-Object System.Windows.Forms.ComboBox
+$cboProc.DropDownStyle = 'DropDown'      # 可编辑
+$cboProc.Location = New-Object System.Drawing.Point(95, 16)
+$cboProc.Size = New-Object System.Drawing.Size(185, 24)
+$form.Controls.Add($cboProc)
 
 $btnRefresh = New-Object System.Windows.Forms.Button
 $btnRefresh.Text = '检测'
-$btnRefresh.Location = New-Object System.Drawing.Point(330, 15)
-$btnRefresh.Size = New-Object System.Drawing.Size(70, 26)
+$btnRefresh.Location = New-Object System.Drawing.Point(286, 15)
+$btnRefresh.Size = New-Object System.Drawing.Size(58, 26)
 $form.Controls.Add($btnRefresh)
+
+$btnDelProc = New-Object System.Windows.Forms.Button
+$btnDelProc.Text = '删除'
+$btnDelProc.Location = New-Object System.Drawing.Point(350, 15)
+$btnDelProc.Size = New-Object System.Drawing.Size(58, 26)
+$form.Controls.Add($btnDelProc)
 
 $lblStatus = New-Object System.Windows.Forms.Label
 $lblStatus.Text = '状态: 未检测'
-$lblStatus.Location = New-Object System.Drawing.Point(410, 18)
-$lblStatus.Size = New-Object System.Drawing.Size(170, 22)
+$lblStatus.Location = New-Object System.Drawing.Point(414, 18)
+$lblStatus.Size = New-Object System.Drawing.Size(168, 22)
 $lblStatus.ForeColor = [System.Drawing.Color]::DimGray
 $form.Controls.Add($lblStatus)
+
+$tip = New-Object System.Windows.Forms.ToolTip
+$tip.SetToolTip($cboProc, '输入进程名后按回车或选中列表项才会被记忆; 展开列表时按 Delete 可删除条目')
+$tip.SetToolTip($btnRefresh, '检测并在进程存在时记住该进程名')
+$tip.SetToolTip($btnDelProc, '从记忆列表(下拉框)中删除当前进程名')
 
 # ---------- 核心勾选区 ----------
 $grpCores = New-Object System.Windows.Forms.GroupBox
@@ -310,9 +329,121 @@ function Write-Log([string]$msg) {
 }
 
 function Get-TargetProcesses {
-    $name = $txtProc.Text.Trim()
+    $name = ([string]$cboProc.Text).Trim()
     if ([string]::IsNullOrWhiteSpace($name)) { return @() }
     return @(Get-Process -Name $name -ErrorAction SilentlyContinue)
+}
+
+# ---------- 进程名历史(下拉框记忆) ----------
+function Read-ProcHistory {
+    # 从配置文件读取历史进程名数组, 失败返回空
+    try {
+        if (Test-Path $script:ProcConfigPath) {
+            $obj = Get-Content $script:ProcConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($obj.PSObject.Properties['ProcessNames'] -and $obj.ProcessNames) {
+                return @($obj.ProcessNames | ForEach-Object { [string]$_ })
+            }
+        }
+    } catch { }
+    return @()
+}
+
+function Write-ProcConfig([string[]]$list) {
+    try {
+        @{ ProcessNames = @($list) } | ConvertTo-Json | Set-Content -Path $script:ProcConfigPath -Encoding UTF8
+        return $true
+    } catch {
+        Write-Log ('保存进程名失败: ' + $_.Exception.Message)
+        return $false
+    }
+}
+
+function Test-InHistory([string[]]$list, [string]$name) {
+    # Windows 进程名不区分大小写
+    return [bool]($list | Where-Object { $_.ToLower() -eq $name.ToLower() })
+}
+
+function Set-ProcComboItems([string[]]$list) {
+    # 重建下拉条目并保留当前输入文本
+    if ($cboProc.DroppedDown) { $cboProc.DroppedDown = $false }
+    $text = $cboProc.Text
+    $cboProc.Items.Clear()
+    foreach ($item in $list) { [void]$cboProc.Items.Add($item) }
+    $cboProc.Text = $text
+}
+
+function Save-ProcHistory([string]$procName) {
+    $name = $procName.Trim()
+    if ([string]::IsNullOrWhiteSpace($name)) { return }
+    $list = @(Read-ProcHistory)
+    if (Test-InHistory $list $name) { return }   # 已在记忆中, 不重复写文件
+    $list += $name
+    if (-not (Write-ProcConfig $list)) { return }
+    Write-Log ('已记住进程名: ' + $name)
+    if ($cboProc.DroppedDown) { return }         # 用户正在浏览列表, 不打断
+    Set-ProcComboItems $list
+}
+
+function Remove-ProcHistory([string]$procName) {
+    $name = $procName.Trim()
+    if ([string]::IsNullOrWhiteSpace($name)) { return }
+    $list = @(Read-ProcHistory)
+    $kept = @($list | Where-Object { $_.ToLower() -ne $name.ToLower() })
+    if ($kept.Count -eq $list.Count) {
+        Write-Log ('进程名不在记忆中: ' + $name)
+        return
+    }
+    if (-not (Write-ProcConfig $kept)) { return }
+    Write-Log ('已删除记忆进程名: ' + $name)
+    Set-ProcComboItems $kept
+}
+
+# 删除按钮入口: 优先按输入框文本匹配条目, 匹不上再取当前选中项
+function Remove-SelectedProcHistory {
+    $name = ([string]$cboProc.Text).Trim()
+    if (-not (Test-InHistory @(Read-ProcHistory) $name)) {
+        $sel = $cboProc.SelectedIndex
+        if ($sel -lt 0) { $sel = $cboProc.FindStringExact($name) }
+        if ($sel -ge 0) { $name = [string]$cboProc.Items[$sel] }
+    }
+    Remove-ProcHistory $name
+}
+
+# 确认动作(回车 / 选列表项 / 检测 / 应用) -> 进程确实存在才记忆
+# $name 缺省取输入框文本; 选中列表项时 Text 尚未刷新, 由调用方传入选中项
+function Confirm-ProcName([string]$name) {
+    if ([string]::IsNullOrWhiteSpace($name)) { $name = [string]$cboProc.Text }
+    $name = $name.Trim()
+    # 回填输入框, 保证界面显示与记忆条目一致
+    if ((([string]$cboProc.Text).Trim()) -ne $name) { $cboProc.Text = $name }
+    if ([string]::IsNullOrWhiteSpace($name)) {
+        Write-Log '进程名为空, 未记忆'
+        Refresh-Status
+        return
+    }
+    if ($name -match '[\*\?\[\]]') {
+        Write-Log ('进程名不支持通配符, 未记忆: ' + $name)
+        return
+    }
+    $procs = @(Get-Process -Name $name -ErrorAction SilentlyContinue)
+    Refresh-Status
+    if ($procs.Count -lt 1) {
+        if ($name.ToLower().EndsWith('.exe')) {
+            Write-Log ('进程名无需带 .exe 后缀, 请输入: ' + $name.Substring(0, $name.Length - 4))
+        } else {
+            Write-Log ('未检测到运行中的进程 ' + $name + ', 未记忆')
+        }
+        return
+    }
+    Save-ProcHistory $name
+}
+
+function Init-ProcCombo {
+    # 用历史进程名填充下拉框; 无历史时默认 PathOfExile_x64
+    $list = @(Read-ProcHistory)
+    if ($list.Count -lt 1) { $list = @('PathOfExile_x64') }
+    foreach ($item in $list) { [void]$cboProc.Items.Add($item) }
+    $cboProc.Text = $list[0]
 }
 
 function Get-AffinityFromChecks {
@@ -344,10 +475,13 @@ function Refresh-Status {
 function Invoke-Apply {
     $procs = Get-TargetProcesses
     if ($procs.Count -lt 1) {
-        Write-Log ('未发现进程: {0}' -f $txtProc.Text.Trim())
+        Write-Log ('未发现进程: {0}' -f ([string]$cboProc.Text).Trim())
         Refresh-Status
         return
     }
+    # 能走到这里说明进程确实存在, 点“应用设置”同样视为确认动作
+    $typed = ([string]$cboProc.Text).Trim()
+    if ($typed -notmatch '[\*\?\[\]]') { Save-ProcHistory $typed }
     $mask = Get-AffinityFromChecks
     $priName = Get-PriorityFromCombo
     if ($mask -eq 0) {
@@ -451,9 +585,38 @@ function Invoke-RelaunchElevated {
 
 # ================= 事件绑定 =================
 $btnApply.Add_Click({ Invoke-Apply })
-$btnRefresh.Add_Click({ Refresh-Status })
+$btnRefresh.Add_Click({ Confirm-ProcName })
+$btnDelProc.Add_Click({ Remove-SelectedProcHistory })
 
-$txtProc.Add_TextChanged({ Refresh-Status })
+# 输入过程只刷新运行状态, 不写记忆
+$cboProc.Add_TextChanged({ Refresh-Status })
+
+# 回车 = 确认当前输入; 列表展开时 Delete = 删除高亮条目
+$cboProc.Add_KeyDown({
+    param($sender, $e)
+    if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Enter) {
+        $e.SuppressKeyPress = $true
+        Confirm-ProcName
+    } elseif ($e.KeyCode -eq [System.Windows.Forms.Keys]::Delete -and $cboProc.DroppedDown -and $cboProc.SelectedIndex -ge 0) {
+        $e.SuppressKeyPress = $true
+        Remove-ProcHistory ([string]$cboProc.Items[$cboProc.SelectedIndex])
+    }
+})
+
+# 从下拉列表选中条目也算确认: 此时 Text 还未刷新, 取已更新的 SelectedIndex
+$cboProc.Add_SelectionChangeCommitted({
+    $idx = $cboProc.SelectedIndex
+    if ($idx -ge 0) { Confirm-ProcName ([string]$cboProc.Items[$idx]) } else { Confirm-ProcName }
+})
+
+# 焦点在编辑区时 Enter 也可能只体现在 KeyPress, 补一道; 去重使得重复触发无副作用
+$cboProc.Add_KeyPress({
+    param($sender, $e)
+    if ([int]$e.KeyChar -eq 13) {
+        $e.Handled = $true
+        Confirm-ProcName
+    }
+})
 
 $chkAutoStart.Add_Click({ Set-AutoStart $chkAutoStart.Checked })
 
@@ -494,6 +657,7 @@ $timer.Start()
 # 同步开机自启复选框状态
 $chkAutoStart.Checked = Test-AutoStart
 
+Init-ProcCombo
 Refresh-Status
 Write-Log ('工具已启动, 逻辑核心 {0} 个, 当前权限: {1}' -f $logicalProcessors, ($(if ($script:IsAdmin) {'管理员'} else {'普通'})))
 
